@@ -147,6 +147,7 @@ impl<'a, 'chain> NameChain<'a, 'chain> {
 
     fn evaluate_single_constraint<B: CryptoOps>(
         &self,
+        kind: SubtreeKind,
         constraint: &GeneralName<'chain>,
         san: &GeneralName<'chain>,
         budget: &mut Budget,
@@ -156,15 +157,18 @@ impl<'a, 'chain> NameChain<'a, 'chain> {
         match (constraint, san) {
             (GeneralName::DNSName(constraint), GeneralName::DNSName(name)) => {
                 // NOTE: A DNS SAN can be a wildcard pattern instead of a normal DNS name.
-                // These are handled by matching unconditionally on the inner name,
-                // since a NC of `foo.com` will match both `foo.com` and any arbitrarily deep
-                // subdomain of `foo.com`, where a wildcard SAN like `*.foo.com` will only
-                // match exactly one subdomain of `foo.com`. Therefore, the NC's matching
-                // set is a strict superset of any possible wildcard SAN pattern.
+                // Wildcard SANs are not covered by RFC 5280, so their semantics depend
+                // on the kind of subtree being evaluated:
+                // * A permitted subtree must cover every name the wildcard can match,
+                //   so `*.foo.com` is permitted by `foo.com` but not by `bar.foo.com`.
+                // * An excluded subtree applies whenever it overlaps with any name the
+                //   wildcard can match, so `*.foo.com` is excluded by both `foo.com`
+                //   and `bar.foo.com`.
                 match (DNSConstraint::new(constraint.0), DNSPattern::new(name.0)) {
-                    (Some(constraint), Some(name)) => {
-                        Ok(Applied(constraint.matches(name.inner_name())))
-                    }
+                    (Some(constraint), Some(name)) => Ok(Applied(match kind {
+                        SubtreeKind::Permitted => constraint.permits(&name),
+                        SubtreeKind::Excluded => constraint.excludes(&name),
+                    })),
                     (_, None) => Err(ValidationError::new(ValidationErrorKind::Other(format!(
                         "unsatisfiable DNS name constraint: malformed SAN {}",
                         name.0
@@ -234,7 +238,12 @@ impl<'a, 'chain> NameChain<'a, 'chain> {
             let mut permit = true;
             if let Some(permitted_subtrees) = &constraints.permitted_subtrees {
                 for p in permitted_subtrees.clone() {
-                    let status = self.evaluate_single_constraint(&p.base, &san, budget)?;
+                    let status = self.evaluate_single_constraint(
+                        SubtreeKind::Permitted,
+                        &p.base,
+                        &san,
+                        budget,
+                    )?;
                     if status.is_applied() {
                         permit = status.is_match();
                         if permit {
@@ -252,7 +261,12 @@ impl<'a, 'chain> NameChain<'a, 'chain> {
 
             if let Some(excluded_subtrees) = &constraints.excluded_subtrees {
                 for e in excluded_subtrees.clone() {
-                    let status = self.evaluate_single_constraint(&e.base, &san, budget)?;
+                    let status = self.evaluate_single_constraint(
+                        SubtreeKind::Excluded,
+                        &e.base,
+                        &san,
+                        budget,
+                    )?;
                     if status.is_match() {
                         return Err(ValidationError::new(ValidationErrorKind::Other(
                             "excluded name constraint matched SAN".into(),
@@ -303,6 +317,16 @@ impl ApplyNameConstraintStatus {
     fn is_match(&self) -> bool {
         matches!(self, Applied(true))
     }
+}
+
+/// Identifies which kind of name constraint subtree a SAN is being evaluated
+/// against. This matters for wildcard DNS SANs, which have different
+/// semantics for permitted and excluded subtrees; see
+/// [`DNSConstraint::permits`] and [`DNSConstraint::excludes`].
+#[derive(Clone, Copy)]
+enum SubtreeKind {
+    Permitted,
+    Excluded,
 }
 
 impl<'a, 'chain, B: CryptoOps> ChainBuilder<'a, 'chain, B> {

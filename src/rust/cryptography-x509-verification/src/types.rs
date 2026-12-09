@@ -138,19 +138,6 @@ impl<'a> DNSPattern<'a> {
             },
         }
     }
-
-    /// Returns the inner `DNSName` within this `DNSPattern`, e.g.
-    /// `foo.com` for `*.foo.com` or `example.com` for `example.com`.
-    ///
-    /// This API must not be used to bypass pattern matching; it exists
-    /// solely to enable checks that only require the inner name, such
-    /// as Name Constraint checks.
-    pub fn inner_name(&self) -> &DNSName<'a> {
-        match self {
-            DNSPattern::Exact(dnsname) => dnsname,
-            DNSPattern::Wildcard(dnsname) => dnsname,
-        }
-    }
 }
 
 /// A `DNSConstraint` represents a DNS name constraint as defined in [RFC 5280 4.2.1.10].
@@ -163,22 +150,13 @@ impl<'a> DNSConstraint<'a> {
         DNSName::new(pattern).map(Self)
     }
 
-    /// Returns true if this `DNSConstraint` matches the given name.
+    /// Returns true if the given exact `DNSName` falls within this
+    /// constraint's subtree.
     ///
     /// Constraint matching is defined by RFC 5280: any DNS name that can
     /// be constructed by simply adding zero or more labels to the left-hand
     /// side of the name satisfies the name constraint.
-    ///
-    /// ```rust
-    /// # use cryptography_x509_verification::types::{DNSConstraint, DNSName};
-    /// let example_com = DNSName::new("example.com").unwrap();
-    /// let badexample_com = DNSName::new("badexample.com").unwrap();
-    /// let foo_example_com = DNSName::new("foo.example.com").unwrap();
-    /// assert!(DNSConstraint::new(example_com.as_str()).unwrap().matches(&example_com));
-    /// assert!(DNSConstraint::new(example_com.as_str()).unwrap().matches(&foo_example_com));
-    /// assert!(!DNSConstraint::new(example_com.as_str()).unwrap().matches(&badexample_com));
-    /// ```
-    pub fn matches(&self, name: &DNSName<'_>) -> bool {
+    fn contains(&self, name: &DNSName<'_>) -> bool {
         // NOTE: This may seem like an obtuse way to perform label matching,
         // but it saves us a few allocations: doing a substring check instead
         // would require us to clone each string and do case normalization.
@@ -192,6 +170,49 @@ impl<'a> DNSConstraint<'a> {
                 .rlabels()
                 .zip(name.rlabels())
                 .all(|(a, o)| a.eq_ignore_ascii_case(o))
+    }
+
+    /// Returns true if the given `DNSPattern` is permitted by this constraint,
+    /// for use with a `permittedSubtrees` name constraint.
+    ///
+    /// Exact names are permitted per RFC 5280 (see `DNSConstraint::contains`).
+    ///
+    /// Wildcard patterns are not covered by RFC 5280. For a permitted subtree,
+    /// every name the wildcard can match must lie within the constraint's
+    /// subtree, i.e. the wildcard's inner name must itself be contained:
+    /// `*.example.com` is permitted by `example.com`, but not by
+    /// `bar.example.com` (since it would also match `foo.example.com`).
+    pub fn permits(&self, pattern: &DNSPattern<'_>) -> bool {
+        match pattern {
+            DNSPattern::Exact(name) => self.contains(name),
+            DNSPattern::Wildcard(inner) => self.contains(inner),
+        }
+    }
+
+    /// Returns true if the given `DNSPattern` is excluded by this constraint,
+    /// for use with an `excludedSubtrees` name constraint.
+    ///
+    /// Exact names are excluded per RFC 5280 (see `DNSConstraint::contains`).
+    ///
+    /// On top of what RFC 5280 specifies, we define behavior for wildcard
+    /// patterns (which are not covered by RFC 5280): a wildcard pattern
+    /// is excluded if the pattern matches the constraint's inner name,
+    /// _or_ if the pattern's inner name is contained by the constraint.
+    /// This allows us to reject DNS names like `*.example.com` when
+    /// the constraint is `example.com` or `bar.example.com`.
+    pub fn excludes(&self, pattern: &DNSPattern<'_>) -> bool {
+        match pattern {
+            DNSPattern::Exact(name) => self.contains(name),
+            DNSPattern::Wildcard(inner) => {
+                // NOTE: This check is not as simple as a single pattern match,
+                // since we need two subtly distinct cases here:
+                // 1. Constraint `bar.example.com` on `*.example.com`
+                // 2. Constraint `example.com` on `*.example.com`
+                // The first case is handled by `DNSPattern::matches`, and the second is handled
+                // by `DNSConstraint::contains`.
+                pattern.matches(&self.0) || self.contains(inner)
+            }
+        }
     }
 }
 
@@ -596,15 +617,65 @@ mod tests {
     fn test_dnsconstraint_matches() {
         let example_com = DNSConstraint::new("example.com").unwrap();
 
-        // Exact domain and arbitrary subdomains match.
-        assert!(example_com.matches(&DNSName::new("example.com").unwrap()));
-        assert!(example_com.matches(&DNSName::new("foo.example.com").unwrap()));
-        assert!(example_com.matches(&DNSName::new("foo.bar.baz.quux.example.com").unwrap()));
+        // Exact domain and arbitrary subdomains match, for both
+        // permitted and excluded subtrees.
+        for name in [
+            "example.com",
+            "foo.example.com",
+            "foo.bar.baz.quux.example.com",
+        ] {
+            let name = DNSPattern::new(name).unwrap();
+            assert!(example_com.permits(&name));
+            assert!(example_com.excludes(&name));
+        }
 
         // Parent domains, distinct domains, and substring domains do not match.
-        assert!(!example_com.matches(&DNSName::new("com").unwrap()));
-        assert!(!example_com.matches(&DNSName::new("badexample.com").unwrap()));
-        assert!(!example_com.matches(&DNSName::new("wrong.com").unwrap()));
+        for name in ["com", "badexample.com", "wrong.com"] {
+            let name = DNSPattern::new(name).unwrap();
+            assert!(!example_com.permits(&name));
+            assert!(!example_com.excludes(&name));
+        }
+    }
+
+    #[test]
+    fn test_dnsconstraint_excludes_wildcard() {
+        let com = DNSConstraint::new("com").unwrap();
+        let example_com = DNSConstraint::new("example.com").unwrap();
+        let bar_example_com = DNSConstraint::new("bar.example.com").unwrap();
+        let baz_bar_example_com = DNSConstraint::new("baz.bar.example.com").unwrap();
+        let other_com = DNSConstraint::new("other.com").unwrap();
+        let any_example_com = DNSPattern::new("*.example.com").unwrap();
+
+        assert!(com.excludes(&any_example_com));
+        assert!(example_com.excludes(&any_example_com));
+        // `*.example.com` can match `bar.example.com`, so an exclusion of
+        // `bar.example.com` must exclude the wildcard.
+        assert!(bar_example_com.excludes(&any_example_com));
+
+        // A constraint on `baz.bar.example.com` doesn't match `*.example.com`,
+        // since `baz.bar.example.com` matches zero or more sublabels of
+        // `baz.bar.example.com` while `*.example.com` matches exactly one
+        // sublabel of `example.com`.
+        assert!(!baz_bar_example_com.excludes(&any_example_com));
+        assert!(!other_com.excludes(&any_example_com));
+    }
+
+    #[test]
+    fn test_dnsconstraint_permits_wildcard() {
+        let com = DNSConstraint::new("com").unwrap();
+        let example_com = DNSConstraint::new("example.com").unwrap();
+        let bar_example_com = DNSConstraint::new("bar.example.com").unwrap();
+        let other_com = DNSConstraint::new("other.com").unwrap();
+        let any_example_com = DNSPattern::new("*.example.com").unwrap();
+
+        assert!(com.permits(&any_example_com));
+        assert!(example_com.permits(&any_example_com));
+
+        // A permitted subtree of `bar.example.com` must not permit
+        // `*.example.com`, since the wildcard can also match names
+        // (like `foo.example.com`) outside of the permitted subtree.
+        assert!(!bar_example_com.permits(&any_example_com));
+        assert!(!other_com.permits(&any_example_com));
     }
 
     #[test]
