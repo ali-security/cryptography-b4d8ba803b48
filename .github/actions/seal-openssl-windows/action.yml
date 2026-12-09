@@ -1,0 +1,76 @@
+name: Build OpenSSL for Windows (seal)
+description: >-
+  seal: the pyca/infra build-windows-openssl.yml artifacts that 45.0.7
+  downloaded (OpenSSL 3.5.2, Aug 2025) have expired, and the current ones ship
+  OpenSSL 4.x which 45.0.7's openssl-sys 0.9.108 refuses. Rebuild them the way
+  pyca/infra@d8ac2454 (the infra commit current when 45.0.7 was released) did:
+  same openssl-version.sh (version, sha256, flags) and same steps, with two
+  runner-drift-only changes from later pyca/infra: build_openssl.bat from
+  72cba49f6e (locates Visual Studio via vswhere instead of the hardcoded VS2022
+  Enterprise path) and extracting with tar instead of WinRAR. Output lands in
+  C:/openssl-<name>/ exactly where the download step used to put it.
+  seal: CVE-2026-45447 - after pyca's openssl-version.sh this also sources
+  .github/actions/seal-openssl-version.sh, which keeps pyca's build flags and
+  only moves the version/sha256 to the fixed OpenSSL 3.5.7.
+inputs:
+  openssl-name:
+    description: 'win32 or win64'
+    required: true
+
+runs:
+  using: "composite"
+
+  steps:
+    - name: Load OpenSSL cache
+      id: cache
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: C:/openssl-${{ inputs.openssl-name }}
+        # seal: CVE-2026-45447 - the version override is part of the key so the 3.5.2 build is not reused
+        key: seal-openssl-windows-${{ inputs.openssl-name }}-d8ac2454-${{ hashFiles('.github/actions/seal-openssl-windows/action.yml', '.github/actions/seal-openssl-version.sh') }}-0
+    - run: choco install -y nasm jom
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+    - name: Export OpenSSL version
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p "$RUNNER_TEMP/openssl-build"
+        curl -fsSL -o "$RUNNER_TEMP/openssl-version.sh" https://raw.githubusercontent.com/pyca/infra/d8ac2454a1b42372b9d6896c78b171cb0c2bb779/cryptography-linux/openssl-version.sh
+        curl -fsSL -o "$RUNNER_TEMP/openssl-build/build_openssl.bat" https://raw.githubusercontent.com/pyca/infra/72cba49f6e419fdff8973ee7db48913053ea8730/windows/openssl/build_openssl.bat
+        source "$RUNNER_TEMP/openssl-version.sh"
+        # seal: CVE-2026-45447 - fixed OpenSSL 3.5.7 (version/sha256 only; pyca's flags kept).
+        # Strip CRs: the runner's autocrlf=true checks the file out with CRLF.
+        eval "$(tr -d '\r' < .github/actions/seal-openssl-version.sh)"
+        echo "OPENSSL_VERSION=$OPENSSL_VERSION" >> $GITHUB_ENV
+        echo "OPENSSL_SHA256=$OPENSSL_SHA256" >> $GITHUB_ENV
+        echo "OPENSSL_BUILD_FLAGS_WINDOWS=$OPENSSL_BUILD_FLAGS_WINDOWS" >> $GITHUB_ENV
+      shell: bash
+    - name: Download OpenSSL source
+      if: steps.cache.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}/openssl-build
+      run: |
+        wget "https://github.com/openssl/openssl/releases/download/${env:OPENSSL_VERSION}/${env:OPENSSL_VERSION}.tar.gz" -OutFile 'openssl-latest.tar.gz'
+        if ((Get-FileHash openssl-latest.tar.gz -Algorithm SHA256).Hash -ne $env:OPENSSL_SHA256) {
+            Write-Error 'Hashes do not match' -ErrorAction Stop
+        }
+      shell: powershell
+    - run: tar -xzf openssl-latest.tar.gz
+      if: steps.cache.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}/openssl-build
+      shell: cmd
+    - run: build_openssl.bat ${{ inputs.openssl-name }}
+      if: steps.cache.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}/openssl-build
+      shell: cmd
+    - name: Place OpenSSL where the pyca/infra download step put it
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p "C:/openssl-${OPENSSL_NAME}"
+        cp -r "$RUNNER_TEMP/openssl-build/build/." "C:/openssl-${OPENSSL_NAME}/"
+      env:
+        OPENSSL_NAME: ${{ inputs.openssl-name }}
+      shell: bash
+    - run: ls -R "C:/openssl-${OPENSSL_NAME}" | head -40
+      env:
+        OPENSSL_NAME: ${{ inputs.openssl-name }}
+      shell: bash
