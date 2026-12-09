@@ -436,6 +436,205 @@ class TestNameConstraintsWildcardSAN:
         assert verified_client.chain == [leaf, ca]
 
 
+class TestSignatureCheckBudget:
+    # CVE-2026-69249: path building must bound the total number of
+    # signature checks it performs, so that adversarial candidate sets
+    # (duplicate self-signed CAs, or many certificates whose subject collides
+    # with the working certificate's issuer) can't force exponential or
+    # otherwise excessive work.
+    validation_time = datetime.datetime(2025, 1, 1)
+    not_before = datetime.datetime(2024, 1, 1)
+    not_after = datetime.datetime(2026, 1, 1)
+
+    @staticmethod
+    def _name(common_name: str) -> x509.Name:
+        return x509.Name(
+            [x509.NameAttribute(NameOID.COMMON_NAME, common_name)]
+        )
+
+    @classmethod
+    def _ca(
+        cls,
+        subject: x509.Name,
+        key: ec.EllipticCurvePrivateKey,
+        issuer: x509.Name,
+        issuer_key: ec.EllipticCurvePrivateKey,
+        ski: bool = True,
+        aki: bool = False,
+    ) -> x509.Certificate:
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(cls.not_before)
+            .not_valid_after(cls.not_after)
+            .add_extension(
+                x509.BasicConstraints(ca=True, path_length=None),
+                critical=True,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=False,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+        )
+        if ski:
+            builder = builder.add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+                critical=False,
+            )
+        if aki:
+            builder = builder.add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    issuer_key.public_key()
+                ),
+                critical=False,
+            )
+        return builder.sign(issuer_key, hashes.SHA256())
+
+    @classmethod
+    def _leaf(
+        cls, issuer: x509.Name, issuer_key: ec.EllipticCurvePrivateKey
+    ) -> x509.Certificate:
+        key = ec.generate_private_key(ec.SECP256R1())
+        return (
+            x509.CertificateBuilder()
+            .subject_name(cls._name("example.com"))
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(cls.not_before)
+            .not_valid_after(cls.not_after)
+            .add_extension(
+                x509.SubjectAlternativeName([x509.DNSName("example.com")]),
+                critical=False,
+            )
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    issuer_key.public_key()
+                ),
+                critical=False,
+            )
+            .sign(issuer_key, hashes.SHA256())
+        )
+
+    @classmethod
+    def _unrelated_root(cls) -> x509.Certificate:
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = cls._name("unrelated root CA")
+        return cls._ca(name, key, name, key)
+
+    def _verifier(self, store: Store):
+        return (
+            PolicyBuilder()
+            .store(store)
+            .time(self.validation_time)
+            .build_server_verifier(DNSName("example.com"))
+        )
+
+    @pytest.mark.parametrize("duplicates", [2, 4, 6])
+    def test_duplicate_self_signed_intermediates(self, duplicates):
+        # Copies of the same self-signed CA as untrusted intermediates
+        # make every copy a valid issuer of every other copy. Without a
+        # signature budget, the search tree grows as
+        # `duplicates ** max_chain_depth`.
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = self._name("looping self-signed CA")
+        looping_ca = self._ca(name, key, name, key)
+        leaf = self._leaf(name, key)
+
+        verifier = self._verifier(Store([self._unrelated_root()]))
+        with pytest.raises(
+            VerificationError,
+            match="Exceeded maximum signature check limit",
+        ):
+            verifier.verify(leaf, [looping_ca] * duplicates)
+
+    def test_reissued_self_signed_intermediates(self):
+        # Same as above, but with distinct (re-issued) certificates that
+        # share a subject and key, so that deduplicating identical
+        # certificates is not enough to bound the search.
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = self._name("looping self-signed CA")
+        looping_cas = [self._ca(name, key, name, key) for _ in range(4)]
+        assert len(set(looping_cas)) == len(looping_cas)
+        leaf = self._leaf(name, key)
+
+        verifier = self._verifier(Store([self._unrelated_root()]))
+        with pytest.raises(
+            VerificationError,
+            match="Exceeded maximum signature check limit",
+        ):
+            verifier.verify(leaf, looping_cas)
+
+    @pytest.mark.parametrize("location", ["intermediates", "store"])
+    def test_name_collision_decoys(self, location):
+        # Many candidate issuers whose subject collides with the leaf's
+        # issuer, but none of which actually signed the leaf. Each costs a
+        # signature check, whether it is untrusted or in the trust store.
+        issuer_key = ec.generate_private_key(ec.SECP256R1())
+        decoy_key = ec.generate_private_key(ec.SECP256R1())
+        name = self._name("colliding CA")
+        leaf = self._leaf(name, issuer_key)
+        decoys = [
+            self._ca(name, decoy_key, name, decoy_key) for _ in range(200)
+        ]
+
+        if location == "store":
+            verifier = self._verifier(Store(decoys))
+            intermediates = []
+        else:
+            verifier = self._verifier(Store([self._unrelated_root()]))
+            intermediates = decoys
+
+        with pytest.raises(
+            VerificationError,
+            match="Exceeded maximum signature check limit",
+        ):
+            verifier.verify(leaf, intermediates)
+
+    @pytest.mark.parametrize("decoy_ski", [True, False])
+    def test_aki_matching_issuer_preferred_over_decoys(self, decoy_ski):
+        # The real intermediate comes after more same-name decoys than the
+        # signature budget allows for, but is still found because candidate
+        # issuers whose SKI matches the child's AKI are tried first.
+        root_key = ec.generate_private_key(ec.SECP256R1())
+        root_name = self._name("budget root CA")
+        root = self._ca(root_name, root_key, root_name, root_key)
+
+        int_key = ec.generate_private_key(ec.SECP256R1())
+        int_name = self._name("budget intermediate CA")
+        intermediate = self._ca(
+            int_name, int_key, root_name, root_key, aki=True
+        )
+
+        decoy_key = ec.generate_private_key(ec.SECP256R1())
+        decoys = [
+            self._ca(int_name, decoy_key, int_name, decoy_key, ski=decoy_ski)
+            for _ in range(200)
+        ]
+        leaf = self._leaf(int_name, int_key)
+
+        verifier = self._verifier(Store([root]))
+        chain = verifier.verify(leaf, [*decoys, intermediate])
+        assert chain == [leaf, intermediate, root]
+
+
 SUPPORTED_EXTENSION_TYPES = (
     x509.AuthorityInformationAccess,
     x509.AuthorityKeyIdentifier,
